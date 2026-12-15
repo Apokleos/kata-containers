@@ -82,6 +82,7 @@ use resource::{ResourceConfig, ResourceManager};
 use runtime_spec as spec;
 use std::collections::HashSet;
 use std::fs::File;
+use std::future::Future;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -134,6 +135,9 @@ struct SandboxInner {
     state: SandboxState,
     exit_info: Option<SandboxExitInfo>,
     created_at: Option<SystemTime>,
+    // A failed start may have created resources that teardown must remove.
+    // Reject retries even before stop() records the sandbox as stopped.
+    start_failed: bool,
     /// start_vm() can fail after creating a process, before a watcher exists.
     vmm_start_attempted: bool,
     vmm_exit_watched: bool,
@@ -145,10 +149,41 @@ impl SandboxInner {
             state: SandboxState::Init,
             exit_info: None,
             created_at: None,
+            start_failed: false,
             vmm_start_attempted: false,
             vmm_exit_watched: false,
         }
     }
+
+    fn needs_start(&self) -> Result<bool> {
+        if self.start_failed || self.state == SandboxState::Stopped {
+            return Err(anyhow!(
+                "cannot start a stopped sandbox or retry a failed sandbox start"
+            ));
+        }
+
+        Ok(self.state == SandboxState::Init)
+    }
+}
+
+async fn finish_failed_start<F>(
+    mut inner: tokio::sync::RwLockWriteGuard<'_, SandboxInner>,
+    start_error: anyhow::Error,
+    stop: F,
+) -> Result<()>
+where
+    F: Future<Output = Result<()>>,
+{
+    inner.start_failed = true;
+    drop(inner);
+
+    if let Err(stop_error) = stop.await {
+        return Err(start_error).context(format!(
+            "failed to stop sandbox after start failure: {stop_error:#}"
+        ));
+    }
+
+    Err(start_error)
 }
 
 /// Announces that the sandbox has stopped.
@@ -1501,31 +1536,40 @@ impl Sandbox for VirtSandbox {
         }
         let sandbox_config = self.sandbox_config.as_ref().unwrap();
 
-        // if sandbox is not in SandboxState::Init then return,
-        // otherwise try to create sandbox
-
         let mut inner = self.inner.write().await;
-        if inner.state != SandboxState::Init {
+        if !inner.needs_start()? {
             warn!(sl!(), "sandbox is started");
             return Ok(());
         }
-        let started = self
-            .prepare_and_start_vm(&mut inner, sandbox_config)
-            .await?;
-        self.run_hooks_and_finalize_network(sandbox_config, started)
-            .await?;
-        self.initialize_guest(sandbox_config).await?;
-        inner.state = SandboxState::Running;
-        inner.created_at = Some(std::time::SystemTime::now());
 
-        // get and store guest details
-        self.store_guest_details()
-            .await
-            .context("failed to store guest details")?;
+        let result: Result<()> = async {
+            let started = self
+                .prepare_and_start_vm(&mut inner, sandbox_config)
+                .await?;
+            self.run_hooks_and_finalize_network(sandbox_config, started)
+                .await?;
+            self.initialize_guest(sandbox_config).await?;
+
+            // get and store guest details
+            self.store_guest_details()
+                .await
+                .context("failed to store guest details")?;
+
+            self.save().await.context("save state")?;
+
+            Ok(())
+        }
+        .await;
+
+        if let Err(start_error) = result {
+            return finish_failed_start(inner, start_error, self.stop()).await;
+        }
+
+        inner.state = SandboxState::Running;
+        inner.created_at = Some(SystemTime::now());
 
         self.start_oom_watcher();
         self.start_health_monitor();
-        self.save().await.context("save state")?;
 
         Ok(())
     }
@@ -2662,6 +2706,47 @@ mod tests {
 
         assert!(not_spawned.is::<VmmNotSpawned>());
         assert!(!failed.is::<VmmNotSpawned>());
+    }
+
+    #[test]
+    fn start_admission_rejects_stopped_and_failed_sandboxes() {
+        let mut inner = SandboxInner::new();
+        assert!(inner.needs_start().unwrap());
+
+        inner.state = SandboxState::Running;
+        assert!(!inner.needs_start().unwrap());
+
+        inner.state = SandboxState::Stopped;
+        assert!(inner.needs_start().is_err());
+
+        // Reject a retry during the gap between releasing inner and stop().
+        inner.state = SandboxState::Init;
+        inner.start_failed = true;
+        assert!(inner.needs_start().is_err());
+    }
+
+    #[tokio::test]
+    async fn failed_start_is_terminal_before_the_sandbox_is_stopped() {
+        let inner = Arc::new(RwLock::new(SandboxInner::new()));
+        let guard = inner.write().await;
+        let stop_inner = inner.clone();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stop_record = stopped.clone();
+
+        let result = timeout(
+            NOTIFY_TIMEOUT,
+            finish_failed_start(guard, anyhow!("guest initialization failed"), async move {
+                assert!(stop_inner.read().await.start_failed);
+                stop_record.store(true, Ordering::Release);
+                Ok(())
+            }),
+        )
+        .await
+        .expect("failed-start shutdown remained blocked");
+
+        assert!(result.is_err());
+        assert!(stopped.load(Ordering::Acquire));
+        assert!(inner.read().await.needs_start().is_err());
     }
 
     #[tokio::test]
