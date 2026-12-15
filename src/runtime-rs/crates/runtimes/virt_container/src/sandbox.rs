@@ -93,7 +93,7 @@ use strum::Display;
 use tokio::sync::{mpsc::Sender, watch, Mutex, RwLock};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
-use tracing::instrument;
+use tracing::{instrument, Instrument};
 
 use crate::vmm_process::VmmProcessIdentity;
 use crate::UNKNOWN_EXIT_STATUS;
@@ -185,6 +185,15 @@ where
     }
 
     Err(start_error)
+}
+
+async fn await_owned_start<F>(start: F) -> Result<()>
+where
+    F: Future<Output = Result<()>> + Send + 'static,
+{
+    tokio::spawn(start)
+        .await
+        .context("wait for sandbox start transaction")?
 }
 
 /// Announces that the sandbox has stopped.
@@ -534,6 +543,50 @@ impl VirtSandbox {
             }
             (Err(e), Ok(_)) => Err(e),
         }
+    }
+
+    async fn run_start_transaction(&self) -> Result<()> {
+        if self.sandbox_config.is_none() {
+            return Err(anyhow!("sandbox config is missing"));
+        }
+        let sandbox_config = self.sandbox_config.as_ref().unwrap();
+
+        let mut inner = self.inner.write().await;
+        if !inner.needs_start()? {
+            warn!(sl!(), "sandbox is started");
+            return Ok(());
+        }
+
+        let result: Result<()> = async {
+            let started = self
+                .prepare_and_start_vm(&mut inner, sandbox_config)
+                .await?;
+            self.run_hooks_and_finalize_network(sandbox_config, started)
+                .await?;
+            self.initialize_guest(sandbox_config).await?;
+
+            // get and store guest details
+            self.store_guest_details()
+                .await
+                .context("failed to store guest details")?;
+
+            self.save().await.context("save state")?;
+
+            Ok(())
+        }
+        .await;
+
+        if let Err(start_error) = result {
+            return finish_failed_start(inner, start_error, self.stop()).await;
+        }
+
+        inner.state = SandboxState::Running;
+        inner.created_at = Some(SystemTime::now());
+
+        self.start_oom_watcher();
+        self.start_health_monitor();
+
+        Ok(())
     }
 
     /// A fresh shim has no child handle for the VMM created by the old shim.
@@ -1545,47 +1598,20 @@ fn oci_spec_vfio_device_paths() -> Vec<String> {
 impl Sandbox for VirtSandbox {
     #[instrument(name = "sb: start", skip_all)]
     async fn start(&self) -> Result<()> {
-        if self.sandbox_config.is_none() {
-            return Err(anyhow!("sandbox config is missing"));
-        }
-        let sandbox_config = self.sandbox_config.as_ref().unwrap();
-
-        let mut inner = self.inner.write().await;
-        if !inner.needs_start()? {
-            warn!(sl!(), "sandbox is started");
-            return Ok(());
-        }
-
-        let result: Result<()> = async {
-            let started = self
-                .prepare_and_start_vm(&mut inner, sandbox_config)
-                .await?;
-            self.run_hooks_and_finalize_network(sandbox_config, started)
-                .await?;
-            self.initialize_guest(sandbox_config).await?;
-
-            // get and store guest details
-            self.store_guest_details()
-                .await
-                .context("failed to store guest details")?;
-
-            self.save().await.context("save state")?;
-
-            Ok(())
-        }
-        .await;
-
-        if let Err(start_error) = result {
-            return finish_failed_start(inner, start_error, self.stop()).await;
-        }
-
-        inner.state = SandboxState::Running;
-        inner.created_at = Some(SystemTime::now());
-
-        self.start_oom_watcher();
-        self.start_health_monitor();
-
-        Ok(())
+        let sandbox = self.clone();
+        // Once accepted, startup owns side effects and must finish or shut
+        // down after a failure even if the RPC handler is dropped.
+        await_owned_start(
+            async move {
+                let result = sandbox.run_start_transaction().await;
+                if let Err(err) = &result {
+                    error!(sl!(), "sandbox start transaction failed: {err:#}");
+                }
+                result
+            }
+            .in_current_span(),
+        )
+        .await
     }
 
     /// Core function for starting a VM from a template
@@ -2782,6 +2808,36 @@ mod tests {
         assert!(result.is_err());
         assert!(stopped.load(Ordering::Acquire));
         assert!(inner.read().await.needs_start().is_err());
+    }
+
+    #[tokio::test]
+    async fn owned_start_continues_after_its_waiter_is_cancelled() {
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let (finished_tx, finished_rx) = tokio::sync::oneshot::channel();
+
+        let waiter = tokio::spawn(async move {
+            await_owned_start(async move {
+                started_tx.send(()).unwrap();
+                release_rx.await.unwrap();
+                finished_tx.send(()).unwrap();
+                Ok(())
+            })
+            .await
+        });
+
+        timeout(NOTIFY_TIMEOUT, started_rx)
+            .await
+            .expect("owned start did not begin")
+            .unwrap();
+        waiter.abort();
+        assert!(waiter.await.unwrap_err().is_cancelled());
+
+        release_tx.send(()).unwrap();
+        timeout(NOTIFY_TIMEOUT, finished_rx)
+            .await
+            .expect("owned start was cancelled with its waiter")
+            .unwrap();
     }
 
     #[tokio::test]
